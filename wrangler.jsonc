@@ -1,0 +1,15 @@
+{
+  "name": "zenvyra-server",
+  "main": "worker.js",
+  "compatibility_date": "2025-09-01",
+  "workers_dev": true,
+  "kv_namespaces": [
+    {
+      "binding": "ZENVYRA_KV",
+      "id": "c2890cbc7d1f48f1bce3aa1c3c8fb9b2"
+    }
+  ],
+  "ai": {
+    "binding": "AI"
+  }
+}
