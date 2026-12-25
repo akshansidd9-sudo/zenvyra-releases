@@ -921,12 +921,15 @@ async function touchUser(store, auth) {
     await store.put("admin:users", users);
   } catch (e) { console.error("touchUser failed:", e && e.message); }
 }
-async function bumpUsage(store, feature) {
+async function bumpUsage(store, feature, outcome) {
   try {
     const day = new Date().toISOString().slice(0, 10);
     const key = "admin:usage:" + day;
     const usage = (await store.get(key)) || {};
     usage[feature] = (usage[feature] || 0) + 1;
+    if (outcome === "ok" || outcome === "failed") {
+      usage[feature + "_" + outcome] = (usage[feature + "_" + outcome] || 0) + 1;
+    }
     await store.put(key, usage, { expirationTtl: 40 * 24 * 3600 });
   } catch (e) { console.error("bumpUsage failed:", e && e.message); }
 }
@@ -1510,9 +1513,8 @@ async function handle(request, env) {
       : path === "/activation/verify" ? "activation"
       : path.startsWith("/admin/") ? "admin" : null;
     await touchUser(store, auth);
-    if (bucket && ["chat","search","voice","photo","video"].includes(bucket)) {
-      await bumpUsage(store, bucket);
-    }
+    // Usage outcome (ok/failed) is recorded in the fetch wrapper once the
+    // final status is known, so Admin distinguishes success from failure.
     if (bucket) {
       const rl = await rateLimit(store, request, bucket);
       if (!rl.allowed) {
@@ -2303,7 +2305,12 @@ async function handle(request, env) {
           banned: Object.keys(banned).length },
         usage: { chat: usageToday.chat || 0, search: usageToday.search || 0,
           voice: usageToday.voice || 0, photo: usageToday.photo || 0,
-          video: usageToday.video || 0, builder: usageToday.builder || 0 },
+          video: usageToday.video || 0, builder: usageToday.builder || 0,
+          chat_ok: usageToday.chat_ok || 0, chat_failed: usageToday.chat_failed || 0,
+          search_ok: usageToday.search_ok || 0, search_failed: usageToday.search_failed || 0,
+          voice_ok: usageToday.voice_ok || 0, voice_failed: usageToday.voice_failed || 0,
+          photo_ok: usageToday.photo_ok || 0, photo_failed: usageToday.photo_failed || 0,
+          video_ok: usageToday.video_ok || 0, video_failed: usageToday.video_failed || 0 },
         revenue: { totalInr: revenue.reduce((sum, e) => sum + (e.amountInr || 0), 0),
           entries: revenue.slice(0, 50) },
         activations: { total: acts.length,
@@ -2372,7 +2379,18 @@ async function handle(request, env) {
 export default {
   async fetch(request, env) {
     try {
-      return await handle(request, env || {});
+      const response = await handle(request, env || {});
+      try {
+        const path = new URL(request.url).pathname.replace(/\/+$/, "") || "/";
+        const bucket = path === "/chat" ? "chat" : path === "/search" ? "search"
+          : path === "/voice" ? "voice" : path === "/video" ? "video"
+          : path === "/photo" || path === "/vision" ? "photo" : null;
+        if (bucket && request.method.toUpperCase() === "POST") {
+          await bumpUsage(storage(env || {}), bucket,
+            response.status < 400 ? "ok" : "failed");
+        }
+      } catch (e) { console.error("usage outcome failed:", e && e.message); }
+      return response;
     } catch (err) {
       // Never leak stack traces to the client.
       console.error("zenvyra-server error:", err && err.message);
