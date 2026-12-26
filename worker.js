@@ -90,8 +90,8 @@ const GATEWAY = {
   voice:  { route: "/voice",  primary: "elevenlabs (ELEVENLABS_API_KEY)",
             fallback: "none (app falls back to free phone voice)",
             dailyCap: 10, ownerDailyCap: 100, maxChars: 500 },
-  video:  { route: "/video",  primary: "agnes agnes-video-2.5-flash (AGNES_API_KEY, $0 free tier, ~1 req/min)",
-            fallback: "none (clean error; app keeps prompt/storyboard tools)",
+  video:  { route: "/video",  primary: "zhipu cogvideox-flash (ZHIPU_API_KEY, free model) -> agnes agnes-video-2.5-flash (AGNES_API_KEY, $0 free tier, ~1 req/min)",
+            fallback: "siliconflow Wan2.2 (SILICONFLOW_API_KEY, finite credit) then clean retryable error",
             dailyCap: 5, ownerDailyCap: 50 },
   photo:  { route: "/photo",  primary: "cloudflare flux-1-schnell (AI binding, free neurons, no watermark) -> agnes agnes-image-2.5-flash fallback",
             fallback: "none (clean error; app own-key Gemini/OpenAI optional)",
@@ -3722,8 +3722,9 @@ async function handle(request, env) {
       gemini: env && env.GEMINI_API_KEY ? "configured" : "missing",
       search: env && env.TAVILY_API_KEY ? "configured" : "missing",
       voice: env && env.ELEVENLABS_API_KEY ? "configured" : "missing",
-      video: env && env.AGNES_API_KEY ? "configured" : "missing",
-      videoModel: "agnes-video-2.5-flash",
+      video: env && (env.ZHIPU_API_KEY || env.AGNES_API_KEY || env.SILICONFLOW_API_KEY) ? "configured" : "missing",
+      videoModel: env && env.ZHIPU_API_KEY ? "cogvideox-flash + agnes-video-2.5-flash" : "agnes-video-2.5-flash",
+      videoFallback: env && env.ZHIPU_API_KEY ? "zhipu-free" : (env && env.SILICONFLOW_API_KEY ? "siliconflow" : "none"),
       photo: env && env.AGNES_API_KEY ? "configured" : "missing",
       photoModel: "@cf/black-forest-labs/flux-1-schnell + agnes-image-2.5-flash fallback",
       chatModel: CHAT_MODEL,
@@ -4342,7 +4343,7 @@ async function handle(request, env) {
     const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
     if (!prompt) return fail(400, "invalid_prompt", "Describe the photo first.");
     if (prompt.length > 2000) return fail(400, "prompt_too_long", "Keep the photo description under 2000 characters.");
-    if (!env || !env.AGNES_API_KEY) {
+    if (!env || (!env.AI && !env.AGNES_API_KEY)) {
       return fail(503, "photo_not_configured", "Server photo is not set up yet. Add your own Gemini/OpenAI key in Settings, or try again later.");
     }
     const sizes = { "9:16": "768x1344", "16:9": "1344x768", "1:1": "1024x1024" };
@@ -4359,30 +4360,50 @@ async function handle(request, env) {
     const qualityPrompt = prompt + ". Ultra detailed, sharp focus, professional lighting, rich colours, high quality, no watermark, no logo, no text unless asked.";
     // Primary: Cloudflare Workers AI FLUX.1 schnell — fast (~seconds),
     // no watermark, free daily neurons. Fallback: Agnes image 2.5 flash.
+    // FLUX.1 schnell accepts ONLY prompt + steps (max 8, prompt max 2048
+    // chars) and returns a square JPEG. Passing width/height makes every
+    // call fail (Workers AI error 5006, verified live 26 Dec 2026: FLUX
+    // never succeeded, requests fell through to Agnes which then 429'd).
+    // Aspect is therefore honoured only on the Agnes fallback; a square
+    // photo that exists beats a 9:16 photo that errors.
     if (env && env.AI) {
       try {
-        const dims = { "9:16": [720, 1280], "16:9": [1280, 720], "1:1": [1024, 1024] }[body.aspect] || [720, 1280];
         const flux = await withTimeout(env.AI.run("@cf/black-forest-labs/flux-1-schnell",
-          { prompt: qualityPrompt, steps: 8, width: dims[0], height: dims[1] }), 60000, "flux");
+          { prompt: qualityPrompt.slice(0, 2048), steps: 8 }), 60000, "flux");
         const b64 = flux && typeof flux.image === "string" ? flux.image : "";
         if (b64) {
           await store.put(countKey, used + 1);
           return json(200, { ok: true, imageUrl: "", imageBase64: b64,
-            model: "@cf/black-forest-labs/flux-1-schnell", size, used: used + 1, limit });
+            model: "@cf/black-forest-labs/flux-1-schnell", size: "1024x1024",
+            used: used + 1, limit });
         }
       } catch (e) { console.error("flux image error:", e && e.message); }
     }
+    if (!env.AGNES_API_KEY) {
+      return json(502, { ok: false, error: "photo_error", retryable: true,
+        message: "Photo could not be created right now. Please try again in a minute." });
+    }
     let data;
     try {
-      const res = await fetchWithTimeout("https://apihub.agnes-ai.com/v1/images/generations", {
-        method: "POST",
-        headers: { "Content-Type": "application/json",
-          Authorization: "Bearer " + cleanSecret(env.AGNES_API_KEY) },
-        body: JSON.stringify({ model: "agnes-image-2.5-flash", prompt: qualityPrompt, size,
-          extra_body: { response_format: "url" } }),
-      }, timeoutMs(env, "AGNES_IMAGE_TIMEOUT_MS", 90000), "agnes-image");
-      data = await withTimeout(res.json().catch(() => null), 15000, "agnes-image");
-      if (!res.ok) throw providerError("agnes-image", res.status, data, env.AGNES_API_KEY);
+      // Agnes free tier rate-limits hard (HTTP 429 seen live 26 Dec 2026).
+      // One quiet server-side retry after a short wait, hidden from user.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const res = await fetchWithTimeout("https://apihub.agnes-ai.com/v1/images/generations", {
+          method: "POST",
+          headers: { "Content-Type": "application/json",
+            Authorization: "Bearer " + cleanSecret(env.AGNES_API_KEY) },
+          body: JSON.stringify({ model: "agnes-image-2.5-flash", prompt: qualityPrompt, size,
+            extra_body: { response_format: "url" } }),
+        }, timeoutMs(env, "AGNES_IMAGE_TIMEOUT_MS", 90000), "agnes-image");
+        data = await withTimeout(res.json().catch(() => null), 15000, "agnes-image");
+        if (res.ok) break;
+        if ((res.status === 429 || res.status === 503) && attempt === 0) {
+          await new Promise((r) => setTimeout(r,
+            timeoutMs(env, "AGNES_IMAGE_RETRY_MS", 20000)));
+          continue;
+        }
+        throw providerError("agnes-image", res.status, data, env.AGNES_API_KEY);
+      }
     } catch (e) {
       console.error("agnes image error:", e && e.message);
       const detail = providerDetail(e);
@@ -4413,7 +4434,7 @@ async function handle(request, env) {
     const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
     if (!prompt) return fail(400, "invalid_prompt", "Describe the video scene first.");
     if (prompt.length > 1000) return fail(400, "prompt_too_long", "Keep the scene description under 1000 characters.");
-    if (!env || (!env.AGNES_API_KEY && !env.SILICONFLOW_API_KEY)) {
+    if (!env || (!env.ZHIPU_API_KEY && !env.AGNES_API_KEY && !env.SILICONFLOW_API_KEY)) {
       return fail(503, "video_not_configured", "Free video is not switched on yet. Prompt and storyboard tools still work free.");
     }
     const aspect = ["9:16", "16:9", "1:1"].includes(body.aspect) ? body.aspect : "9:16";
@@ -4426,6 +4447,38 @@ async function handle(request, env) {
       return json(429, { ok: false, error: "daily_limit",
         message: "Daily free video limit reached (" + limit + "/day). It resets at midnight UTC.",
         used, limit });
+    }
+    // Primary free route: Zhipu CogVideoX-Flash (free model, secret
+    // ZHIPU_API_KEY from open.bigmodel.cn — no paid plan). Agnes queue is
+    // often full, so a configured Zhipu key goes first; on any Zhipu
+    // failure we fall through to Agnes -> SiliconFlow below.
+    if (env && env.ZHIPU_API_KEY) {
+      try {
+        const zpSize = aspect === "16:9" ? "1280x720" : aspect === "1:1" ? "960x960" : "720x1280";
+        const zpRes = await fetchWithTimeout("https://open.bigmodel.cn/api/paas/v4/videos/generations", {
+          method: "POST",
+          headers: { "Content-Type": "application/json",
+            Authorization: "Bearer " + cleanSecret(env.ZHIPU_API_KEY) },
+          body: JSON.stringify({ model: "cogvideox-flash", prompt,
+            quality: "speed", with_audio: false, size: zpSize,
+            duration: duration === 10 ? 10 : 5, fps: 30 }),
+        }, 60000, "zhipu");
+        const zpData = await withTimeout(zpRes.json().catch(() => null), 15000, "zhipu");
+        if (zpRes.ok && zpData && zpData.id) {
+          await store.put(countKey, used + 1);
+          return json(200, { ok: true, videoId: "zp_" + String(zpData.id),
+            status: "queued", model: "cogvideox-flash",
+            provider: "zhipu", used: used + 1, limit });
+        }
+        console.error("zhipu video http", zpRes.status,
+          safeProviderMessage(zpData, env.ZHIPU_API_KEY));
+      } catch (zpErr) {
+        console.error("zhipu video error:", zpErr && zpErr.message);
+      }
+    }
+    if (!env.AGNES_API_KEY && !env.SILICONFLOW_API_KEY) {
+      return json(502, { ok: false, error: "video_error", retryable: true,
+        message: "The free video queue is full right now. The app will retry automatically." });
     }
     let data; let lastVideoError = null;
     for (let serverAttempt = 0; serverAttempt < 4; serverAttempt++) {
@@ -4513,6 +4566,33 @@ async function handle(request, env) {
     const id = url.searchParams.get("id") || "";
     if (!/^[A-Za-z0-9._-]{3,160}$/.test(id)) {
       return fail(400, "invalid_id", "Missing video task id.");
+    }
+    // Zhipu CogVideoX-Flash tasks carry a zp_ prefix.
+    if (id.startsWith("zp_")) {
+      if (!env || !env.ZHIPU_API_KEY) {
+        return fail(503, "video_not_configured", "Free video is not switched on yet.");
+      }
+      try {
+        const zpRes = await fetchWithTimeout(
+          "https://open.bigmodel.cn/api/paas/v4/async-result/" + encodeURIComponent(id.slice(3)), {
+          headers: { Authorization: "Bearer " + cleanSecret(env.ZHIPU_API_KEY) },
+        }, 30000, "zhipu");
+        const zp = await withTimeout(zpRes.json().catch(() => null), 15000, "zhipu");
+        if (!zpRes.ok) throw providerError("zhipu", zpRes.status, zp, env.ZHIPU_API_KEY);
+        const st = String((zp && zp.task_status) || "");
+        const vUrl = zp && Array.isArray(zp.video_result) && zp.video_result[0]
+          ? String(zp.video_result[0].url || "") : "";
+        const mapped = st === "SUCCESS" ? "completed" : st === "FAIL" ? "failed" : "in_progress";
+        return json(200, { ok: true, status: mapped,
+          progress: mapped === "completed" ? 100 : null,
+          videoUrl: mapped === "completed" ? vUrl : "",
+          detail: mapped === "failed" ? safeProviderMessage(zp, env.ZHIPU_API_KEY) : "",
+          size: "", seconds: "" });
+      } catch (e) {
+        const detail = providerDetail(e);
+        return fail(502, "video_error",
+          "Could not check video progress" + (detail ? " (" + detail + ")" : "") + ". Please try again.");
+      }
     }
     // SiliconFlow fallback tasks carry an sf_ prefix.
     if (id.startsWith("sf_")) {
