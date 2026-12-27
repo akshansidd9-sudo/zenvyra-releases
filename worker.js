@@ -444,11 +444,18 @@ function corsHeaders(request) {
   return headers;
 }
 
-function jsonResponse(status, body, request) {
+function jsonResponse(status, body, request, extraHeaders) {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { "Content-Type": "application/json", ...corsHeaders(request) },
+    headers: { "Content-Type": "application/json", ...corsHeaders(request),
+      ...(extraHeaders || {}) },
   });
+}
+// Only for data that is IDENTICAL for everyone (version, auth config).
+// Private/protected responses always keep Cache-Control: no-store.
+function publicJson(status, body, request, maxAgeSeconds) {
+  return jsonResponse(status, body, request,
+    { "Cache-Control": "public, max-age=" + maxAgeSeconds });
 }
 
 function failResponse(status, error, message, request) {
@@ -745,6 +752,18 @@ async function verifyGoogleIdToken(jwt) {
   };
 }
 
+// Server-internal lookup cache (never served to clients): the banned
+// blob was read from KV on EVERY protected request. 15s TTL; /admin/ban
+// invalidates it in its own isolate, other isolates catch up within 15s.
+let bannedCache = { value: null, expiresAt: 0 };
+async function bannedList(store) {
+  const now = Date.now();
+  if (bannedCache.value && bannedCache.expiresAt > now) return bannedCache.value;
+  const banned = (await store.get("admin:banned")) || {};
+  bannedCache = { value: banned, expiresAt: now + 15000 };
+  return banned;
+}
+
 async function authenticate(request, env, store) {
   const header = request.headers.get("Authorization") || "";
   const m = header.match(/^Bearer\s+(.+)$/i);
@@ -762,7 +781,7 @@ async function authenticate(request, env, store) {
   else return authError(401, "unauthorized", "Invalid sign-in token. Please sign in again or update the app to the latest version.");
   if (auth && auth.ok && store && !auth.isOwner) {
     try {
-      const banned = await store.get("admin:banned");
+      const banned = await bannedList(store);
       if (banned && banned[auth.identity]) {
         return authError(403, "account_banned", "This account has been suspended. Contact support via Help & Support in the app.");
       }
@@ -788,7 +807,10 @@ async function rateLimit(store, request, bucket) {
   const key = "rl:" + bucket + ":" + encodeURIComponent(ip).slice(0, 64) + ":" + hour;
   try {
     const used = (await store.get(key)) || 0;
-    if (used >= limit) return { allowed: false, limit, used };
+    if (used >= limit) {
+      return { allowed: false, limit, used,
+        retryAfterSeconds: Math.max(1, 3600 - Math.floor(Date.now() / 1000) % 3600) };
+    }
     await store.put(key, used + 1, { expirationTtl: 7200 });
     return { allowed: true, limit, used: used + 1 };
   } catch (e) {
@@ -1011,12 +1033,22 @@ function trialView(record, created) {
 // Lightweight registry so the owner dashboard has real numbers without a
 // database: admin:users {identity:{typ,firstSeen,lastSeen}}, capped and
 // write-throttled (only new users or >1h since lastSeen write).
+let versionCache = { body: null, expiresAt: 0 };
+const touchSeenCache = new Map(); // identity -> last KV check (this isolate)
 async function touchUser(store, auth) {
   try {
     const now = Date.now();
+    // The admin:users blob (up to 5,000 users) was read on EVERY
+    // protected request. If this isolate checked this user within the
+    // hour, lastSeen is fresh enough for the dashboard — skip the read.
+    const seenAt = touchSeenCache.get(auth.identity);
+    if (seenAt && now - seenAt < 3600000) return;
     const users = (await store.get("admin:users")) || {};
     const rec = users[auth.identity];
-    if (rec && now - (rec.lastSeen || 0) < 3600000) return;
+    if (rec && now - (rec.lastSeen || 0) < 3600000) {
+      touchSeenCache.set(auth.identity, now);
+      return;
+    }
     users[auth.identity] = {
       typ: auth.typ, firstSeen: rec ? rec.firstSeen : now, lastSeen: now,
     };
@@ -1026,6 +1058,8 @@ async function touchUser(store, auth) {
       for (const k of keys.slice(0, keys.length - 5000)) delete users[k];
     }
     await store.put("admin:users", users);
+    if (touchSeenCache.size > 10000) touchSeenCache.clear();
+    touchSeenCache.set(auth.identity, now);
   } catch (e) { console.error("touchUser failed:", e && e.message); }
 }
 async function bumpUsage(store, feature, outcome) {
@@ -1039,6 +1073,17 @@ async function bumpUsage(store, feature, outcome) {
     }
     await store.put(key, usage, { expirationTtl: 40 * 24 * 3600 });
   } catch (e) { console.error("bumpUsage failed:", e && e.message); }
+}
+
+// Optional ?limit=&offset= for list routes. No params = full list
+// (current app behaviour unchanged); limit is clamped 1..200.
+function paginate(list, url) {
+  const rawLimit = url.searchParams.get("limit");
+  if (rawLimit === null) return { items: list, total: list.length };
+  const limit = Math.min(200, Math.max(1, parseInt(rawLimit, 10) || 50));
+  const offset = Math.max(0, parseInt(url.searchParams.get("offset"), 10) || 0);
+  return { items: list.slice(offset, offset + limit), total: list.length,
+    limit, offset };
 }
 
 /* ---------------- routes ---------------- */
@@ -3625,8 +3670,19 @@ async function webAppHtml() {
   return webAppHtmlCache;
 }
 
-async function webAppResponse() {
-  return new Response(await webAppHtml(), { status: 200, headers: {
+let webAppEtag = null;
+async function webAppResponse(request) {
+  const html = await webAppHtml();
+  if (!webAppEtag) {
+    webAppEtag = '"' + html.length.toString(36) + "-" +
+      base36(cyrb53(html.slice(0, 4096) + html.slice(-4096), 7), 8) + '"';
+  }
+  if (request && request.headers.get("If-None-Match") === webAppEtag) {
+    return new Response(null, { status: 304, headers: {
+      ETag: webAppEtag, "Cache-Control": "no-cache" } });
+  }
+  return new Response(html, { status: 200, headers: {
+    ETag: webAppEtag,
     "Content-Type": "text/html; charset=utf-8",
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
@@ -3677,7 +3733,7 @@ async function handle(request, env) {
   // The page loads publicly; API calls need Google/Facebook sign-in,
   // exactly like the Android app.
   if (method === "GET" && (path === "/" || path === "/app")) {
-    return webAppResponse();
+    return webAppResponse(request);
   }
   if (method === "GET" && (path === "/logo-full.webp" ||
       path === "/logo-mark.webp" || path === "/upi-qr.png" ||
@@ -3707,8 +3763,9 @@ async function handle(request, env) {
   // users never tap a login that cannot work.
   if (path === "/auth/config" && method === "GET") {
     const fb = facebookConfig(env);
-    return json(200, { ok: true, google: true,
-      facebook: { enabled: fb.enabled, appId: fb.enabled ? fb.appId : null } });
+    return publicJson(200, { ok: true, google: true,
+      facebook: { enabled: fb.enabled, appId: fb.enabled ? fb.appId : null } },
+      request, 60);
   }
 
   if (path === "/auth/facebook/start" && method === "GET") {
@@ -3719,8 +3776,10 @@ async function handle(request, env) {
     }
     const rl = await rateLimit(store, request, "facebook");
     if (!rl.allowed) {
-      return json(429, { ok: false, error: "rate_limited",
-        message: "Too many requests. Please try again later.", limit: rl.limit });
+      return jsonResponse(429, { ok: false, error: "rate_limited",
+        message: "Too many requests. Please try again later.", limit: rl.limit,
+        retryAfterSeconds: rl.retryAfterSeconds || 60 }, request,
+        { "Retry-After": String(rl.retryAfterSeconds || 60) });
     }
     const platform = url.searchParams.get("platform") === "app" ? "app" : "web";
     const nonce = url.searchParams.get("nonce") || "";
@@ -3824,9 +3883,10 @@ async function handle(request, env) {
     if (bucket) {
       const rl = await rateLimit(store, request, bucket);
       if (!rl.allowed) {
-        return json(429, { ok: false, error: "rate_limited",
+        return jsonResponse(429, { ok: false, error: "rate_limited",
           message: "Too many requests from this network. Please try again later.",
-          limit: rl.limit });
+          limit: rl.limit, retryAfterSeconds: rl.retryAfterSeconds || 60 },
+          request, { "Retry-After": String(rl.retryAfterSeconds || 60) });
       }
     }
   }
@@ -4074,7 +4134,9 @@ async function handle(request, env) {
   if (path === "/tasks" && method === "GET") {
     const user = auth.identity;
     const tasks = (await store.get("tasks:" + user)) || [];
-    return json(200, { ok: true, user, tasks });
+    const page = paginate(tasks, url);
+    return json(200, { ok: true, user, tasks: page.items, total: page.total,
+      ...(page.limit ? { limit: page.limit, offset: page.offset } : {}) });
   }
 
   if (path === "/tasks/update" && method === "POST") {
@@ -4117,7 +4179,9 @@ async function handle(request, env) {
   if (path === "/memory" && method === "GET") {
     const user = auth.identity;
     const notes = (await store.get("memory:" + user)) || [];
-    return json(200, { ok: true, user, notes });
+    const page = paginate(notes, url);
+    return json(200, { ok: true, user, notes: page.items, total: page.total,
+      ...(page.limit ? { limit: page.limit, offset: page.offset } : {}) });
   }
 
   if (path === "/memory/delete" && method === "POST") {
@@ -4781,18 +4845,27 @@ async function handle(request, env) {
     // {"latest":"1.6.3","versionCode":18,"url":"https://.../ZenvyraAI-v1.6.3.apk","notes":"What changed","force":false}
     // Default below = latest built version. It only announces an update
     // when KV config:version has a HIGHER versionCode + a public url.
-    const cfg = await store.get("config:version");
-    if (cfg && typeof cfg === "object") {
-      return json(200, {
-        ok: true,
-        latest: String(cfg.latest || "1.6.3"),
-        versionCode: Number(cfg.versionCode) || 19,
-        url: String(cfg.url || ""),
-        notes: String(cfg.notes || ""),
-        force: cfg.force === true,
-      });
+    // Same answer for everyone: cache in-isolate 30s so an app-open
+    // burst (100 users at once) is one KV read, not a hundred.
+    const nowMs = Date.now();
+    if (!versionCache.body || versionCache.expiresAt <= nowMs) {
+      const cfg = await store.get("config:version");
+      // Cache only a real release config; the no-config default is
+      // never cached, so the owner's first config appears immediately.
+      // A later release change lags at most 30s in this isolate.
+      versionCache = {
+        expiresAt: cfg && typeof cfg === "object" ? nowMs + 30000 : 0,
+        body: cfg && typeof cfg === "object" ? {
+          ok: true,
+          latest: String(cfg.latest || "1.6.3"),
+          versionCode: Number(cfg.versionCode) || 19,
+          url: String(cfg.url || ""),
+          notes: String(cfg.notes || ""),
+          force: cfg.force === true,
+        } : { ok: true, latest: "1.6.3", versionCode: 19, url: "", notes: "", force: false },
+      };
     }
-    return json(200, { ok: true, latest: "1.6.3", versionCode: 19, url: "", notes: "", force: false });
+    return publicJson(200, versionCache.body, request, 30);
   }
 
   if (path.startsWith("/admin/")) {
@@ -4800,13 +4873,19 @@ async function handle(request, env) {
       return fail(403, "owner_only", "Admin dashboard is available to the verified owner account only.");
     }
     if (path === "/admin/stats" && method === "GET") {
-      const users = (await store.get("admin:users")) || {};
-      const banned = (await store.get("admin:banned")) || {};
-      const revenue = (await store.get("admin:revenue")) || [];
-      const acts = (await store.get("admin:activations")) || [];
-      const referralTotals = (await store.get("admin:referrals")) || { claims: 0, tokensGranted: 0 };
       const day = new Date().toISOString().slice(0, 10);
-      const usageToday = (await store.get("admin:usage:" + day)) || {};
+      const [usersRaw, bannedRaw, revenueRaw, actsRaw, referralRaw, usageRaw] =
+        await Promise.all([
+          store.get("admin:users"), store.get("admin:banned"),
+          store.get("admin:revenue"), store.get("admin:activations"),
+          store.get("admin:referrals"), store.get("admin:usage:" + day),
+        ]);
+      const users = usersRaw || {};
+      const banned = bannedRaw || {};
+      const revenue = revenueRaw || [];
+      const acts = actsRaw || [];
+      const referralTotals = referralRaw || { claims: 0, tokensGranted: 0 };
+      const usageToday = usageRaw || {};
       const now = Date.now();
       // Historical guest identities (disabled 27 Dec 2026) are hidden:
       // Admin shows Google/Facebook accounts only.
@@ -4815,9 +4894,11 @@ async function handle(request, env) {
       const recent = identities
         .sort((a, b) => (users[b].lastSeen || 0) - (users[a].lastSeen || 0))
         .slice(0, 50);
+      const trials = await Promise.all(
+        recent.map((identity) => store.get("trial:" + identity)));
       const recentUsers = [];
-      for (const identity of recent) {
-        const trial = await store.get("trial:" + identity);
+      recent.forEach((identity, idx) => {
+        const trial = trials[idx];
         const act = acts.find((a) => a.identity === identity);
         recentUsers.push({
           identity, typ: users[identity].typ,
@@ -4827,7 +4908,7 @@ async function handle(request, env) {
           trialEndsAt: trial ? new Date(trial.startedAt + TRIAL_DAYS * 86400000).toISOString() : null,
           proExpiry: act ? act.expiry : null,
         });
-      }
+      });
       return json(200, { ok: true,
         users: { total: identities.length,
           google: identities.filter((i) => users[i].typ === "google").length,
@@ -4916,6 +4997,7 @@ async function handle(request, env) {
         delete banned[identity];
       }
       await store.put("admin:banned", banned);
+      bannedCache = { value: banned, expiresAt: Date.now() + 15000 };
       return json(200, { ok: true, identity, banned: !!banned[identity] });
     }
   }
@@ -4923,30 +5005,90 @@ async function handle(request, env) {
   return fail(404, "not_found", "Unknown route: " + method + " " + path);
 }
 
+/* Heavy-work gate: bounded concurrency per AI bucket (this isolate)
+ * with a short FIFO wait. 100 users at once must not become 100
+ * simultaneous upstream calls against free quotas, and nobody should
+ * hang: over capacity = friendly retryable 503 + Retry-After.
+ * Per-isolate only — a global queue is a later, owner-approved phase. */
+const GATE_LIMITS = { chat: 60, search: 30, voice: 15, photo: 10, video: 6 };
+const GATE_WAIT_MS = { chat: 10000, search: 10000, voice: 15000, photo: 15000, video: 15000 };
+const gateState = {}; // bucket -> { running, waiters: [resolve] }
+function gateBucketFor(path, method) {
+  if (method !== "POST") return null;
+  return path === "/chat" ? "chat" : path === "/search" ? "search"
+    : path === "/voice" ? "voice" : path === "/video" ? "video"
+    : path === "/photo" || path === "/vision" ? "photo" : null;
+}
+async function gateAcquire(bucket, env) {
+  const limit = Math.max(1, Math.min(GATE_LIMITS[bucket],
+    Number(env && env["GATE_" + bucket.toUpperCase()]) || GATE_LIMITS[bucket]));
+  const st = gateState[bucket] || (gateState[bucket] = { running: 0, waiters: [] });
+  if (st.running < limit) { st.running++; return true; }
+  if (st.waiters.length >= 200) return false;
+  const waitMs = timeoutMs(env, "GATE_WAIT_MS", GATE_WAIT_MS[bucket]);
+  const got = await new Promise((resolve) => {
+    const waiter = { resolve, timer: null };
+    waiter.timer = setTimeout(() => {
+      const i = st.waiters.indexOf(waiter);
+      if (i >= 0) st.waiters.splice(i, 1);
+      resolve(false);
+    }, waitMs);
+    st.waiters.push(waiter);
+  });
+  return got; // slot ownership transfers from gateRelease, running unchanged
+}
+function gateRelease(bucket) {
+  const st = gateState[bucket];
+  if (!st) return;
+  const next = st.waiters.shift();
+  if (next) { clearTimeout(next.timer); next.resolve(true); }
+  else st.running = Math.max(0, st.running - 1);
+}
+
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
+    const path = new URL(request.url).pathname.replace(/\/+$/, "") || "/";
+    const bucket = gateBucketFor(path, request.method.toUpperCase());
+    let gated = false;
     try {
-      const response = await handle(request, env || {});
-      try {
-        const path = new URL(request.url).pathname.replace(/\/+$/, "") || "/";
-        const bucket = path === "/chat" ? "chat" : path === "/search" ? "search"
-          : path === "/voice" ? "voice" : path === "/video" ? "video"
-          : path === "/photo" || path === "/vision" ? "photo" : null;
-        if (bucket && request.method.toUpperCase() === "POST") {
-          const st = storage(env || {});
-          await bumpUsage(st, bucket, response.status < 400 ? "ok" : "failed");
-          if (response.status < 400) {
-            const last = (await st.get("health:lastOk")) || {};
-            last[bucket] = new Date().toISOString();
-            await st.put("health:lastOk", last);
-          }
+      if (bucket) {
+        gated = await gateAcquire(bucket, env || {});
+        if (!gated) {
+          return jsonResponse(503, { ok: false, error: "server_busy",
+            retryable: true, retryAfterSeconds: 15,
+            message: "Many people are using Zenvyra right now. Please wait a few seconds and try again." },
+            request, { "Retry-After": "15" });
         }
-      } catch (e) { console.error("usage outcome failed:", e && e.message); }
+      }
+      const response = await handle(request, env || {});
+      if (bucket) {
+        // Bookkeeping off the response path: usage + lastOk were awaited
+        // KV writes on two hot keys shared by every user.
+        const bookkeeping = (async () => {
+          try {
+            const st = storage(env || {});
+            const jobs = [bumpUsage(st, bucket,
+              response.status < 400 ? "ok" : "failed")];
+            if (response.status < 400) {
+              jobs.push((async () => {
+                const last = (await st.get("health:lastOk")) || {};
+                last[bucket] = new Date().toISOString();
+                await st.put("health:lastOk", last);
+              })());
+            }
+            await Promise.all(jobs);
+          } catch (e) { console.error("usage outcome failed:", e && e.message); }
+        })();
+        if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(bookkeeping);
+        else await bookkeeping; // local tests: deterministic
+      }
       return response;
     } catch (err) {
       // Never leak stack traces to the client.
       console.error("zenvyra-server error:", err && err.message);
       return failResponse(500, "server_error", "Something went wrong on the server.", request);
+    } finally {
+      if (gated) gateRelease(bucket);
     }
   },
 };
